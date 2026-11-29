@@ -5,6 +5,7 @@
 
 data/
 logs/
+plots/
 
 *.png
 *.csv
