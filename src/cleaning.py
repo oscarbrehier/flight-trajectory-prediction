@@ -75,21 +75,21 @@ def keep_arrivals(
  
  	A flight counts as an arrival if:
   		- it is last point is within `max_distance_km` of the airport
-    	- that last point was on the ground or below `max_altitude_m`
-     	- and at some point the flight was above `min_airborne_alt_m`
-      		(this rules out aircraft that only moved while on ground).
-        
-    Args:
-    	df: Flights DataFrame from split_flights (needs flight_id, latitude
-     		longitude, geo_altitude, on_ground) sorted by time.
-       	airport_coords: Dict with `lat` and `lon` of the airport in degrees.
-        max_distance_km: Max distance of the last point to the airport.
-        max_altitude_m: Max altitude of the last point, if not on ground.
-        min_airborne_alt_m: Altitude the flight must have exceeded at least once.
-        
-    Returns a new DataFrame with all the rows of the arriving flights. The input
-    is not modified.
-    """
+		- that last point was on the ground or below `max_altitude_m`
+	 	- and at some point the flight was above `min_airborne_alt_m`
+	  		(this rules out aircraft that only moved while on ground).
+		
+	Args:
+		df: Flights DataFrame from split_flights (needs flight_id, latitude
+	 		longitude, geo_altitude, on_ground) sorted by time.
+	   	airport_coords: Dict with `lat` and `lon` of the airport in degrees.
+		max_distance_km: Max distance of the last point to the airport.
+		max_altitude_m: Max altitude of the last point, if not on ground.
+		min_airborne_alt_m: Altitude the flight must have exceeded at least once.
+		
+	Returns a new DataFrame with all the rows of the arriving flights. The input
+	is not modified.
+	"""
 	final_point = df.groupby("flight_id").tail(1).copy()
 	final_point["distance_to_airport_km"] = geo.haversine_km(final_point["latitude"], final_point["longitude"], airport_coords["lat"], airport_coords["lon"])
  
@@ -167,3 +167,136 @@ def fix_altitude_spikes(df, max_vertical_ms=50, min_jump_m=300):
 	is_spike = (vspeed_ms.abs() > max_vertical_ms) & (alt_change_m.abs() > min_jump_m)
 	out.loc[is_spike, "geo_altitude"] = np.nan
 	return out
+
+RESAMPLE_COLUMNS = ["latitude", "longitude", "geo_altitude", "velocity", "vertical_rate"]
+ID_COLUMNS = ["flight_id", "icao24", "callsign"]
+
+def resample_flight(flight, freq="10s"):
+	"""Resample a flight onto an evenly spaced time grid.
+ 
+	Builds a grid with one point every `freq`, from the flights
+	first real point to its last, so the grid never goes beyond
+	the real data. Each grid point is filled by time-based
+	interpolation between the real points around it.
+ 
+	Only the columns in RESAMPLE_COLUMNS are interpolated. The
+	ID columns (flight_id, icao24, callsign) are a flight and
+	copied to every row.
+ 
+	Args:
+		flight: Rows of a single flight, with time position (Unix s),
+			the RESAMPLE_COLUMNS and the ID_COLUMNS.
+		freq: Grid spacing, as a pandas frequency string.
+  
+	Returns a new DataFrame with one row per time, a `time`
+	column (UTC datetime), the interpolated columns and the ID
+	columns. Empty if the flight is shorter than one grid step.
+	The input is not modified.
+ 	"""
+	data = flight[["time_position"] + RESAMPLE_COLUMNS].copy()
+	data["time_position"] = pd.to_datetime(data["time_position"], unit="s", utc=True)
+	data = data.set_index("time_position")
+ 
+	grid = pd.date_range(
+		start=data.index.min().ceil(freq),
+		end=data.index.max().floor(freq),
+		freq=freq
+	)
+
+	combined = data.reindex(data.index.union(grid))
+	combined = combined.interpolate(method="time")
+
+	resampled = combined.loc[grid]
+	resampled.index.name = "time"
+	resampled = resampled.reset_index()
+ 
+	for col in ID_COLUMNS:
+		resampled[col] = flight[col].iloc[0]
+ 
+	return resampled
+
+
+def resample_flights(df, freq="10s"):
+	"""Resample every flight onto its own evenly space time grid.
+ 
+	Applies resample_flight to each flight_id and combines the
+	results. Flights shorter than one grid step produce no rows
+	and dissapear.
+ 
+	Args:
+		flight: Rows of a single flight, with time position (Unix s),
+			the RESAMPLE_COLUMNS and the ID_COLUMNS.
+		freq: Grid spacing, as a pandas frequency string.
+
+	Returns a new DataFrame with one row per flight and grid time,
+	with columns time, the RESAMPLE_COLUMNS and ID_COLUMNS, and a
+	new index. Empty (with those columns) if df has no flights.
+ 	The input is not modified.
+ 	"""
+	resampled = [
+		resample_flight(flight, freq)
+		for _, flight in df.groupby("flight_id")
+	]
+	
+	if not resampled:
+		return pd.DataFrame(columns=["time"] + RESAMPLE_COLUMNS + ID_COLUMNS)
+ 
+	return pd.concat(resampled, ignore_index=True)
+
+def keep_airborne(df):
+	"""Keep only the points where the aircraft is airborne.
+ 
+	The model predicts airborne trajectories, so ground points
+	are not needed. They also have no geo_altitude: left in,
+	resampling would repeat the last airborne altitude over them
+	or leave NaNs at the start of a flight that begins on the	
+	ground.
+ 
+	Run this after keep_arrivals (which needs the ground points
+ 	to recognise a landing) and before resample_flights.
+  
+	Args:
+		df: Flights DataFrame with an on_ground column.
+  
+	Returns a new DataFrame with only rows where on_ground is
+	False and a new index. The input is not modified.
+ 	"""
+	return df[~df["on_ground"]].reset_index(drop=True)
+
+def drop_incomplete_rows(df):
+	"""Drop rows that still have a missing value after resampling.
+ 
+	Interpolation can only fill a gap with a known value on both sides.
+	A missing value at the very start of the flight has nothing before it,
+	so it stays NaN. Such rows are dropped, which only trims a few seconds
+	off the start or end of a flight. The reset of the flight is kept.
+ 
+	Run this last, after resampling_flights.
+ 
+	Args:
+		df: Flights DataFrame with RESAMPLE_COLUMNS.
+  
+	Returns a new DataFrame with no NaN in the RESAMPLE_COLUMNS, and a new
+	index. The input is not modified.
+ 	"""
+	return df.dropna(subset=RESAMPLE_COLUMNS).reset_index(drop=True)
+
+def exclude_dates(df, dates):
+	"""Remove every flight that started on one of the given dates.
+ 
+ 	A flight's date is the date of its first snapshot_time (UTC), so a
+  	flight that started late on a excluded day and continued past
+   	midnight is removed entirely, not cut in half.
+    
+    Args:
+    	df: Flights DataFrame with flight_id and snapshot_time.
+     	dates: Dates to exclude, as 'YYYY-MM-DD' strings.
+    
+    Returns a new DataFrame without those flights, with a new index.
+    The input is not modified.  
+    """
+	flight_dates = df.groupby("flight_id")["snapshot_time"].min().dt.date
+	excluded = flight_dates.isin(pd.to_datetime(dates).date)
+	excluded_ids = flight_dates[excluded].index
+	return df[~df["flight_id"].isin(excluded_ids)].reset_index(drop=True)
+	
