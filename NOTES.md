@@ -246,6 +246,84 @@ Choosing the range (2-day data, 1,156 arrivals):
 
 ---
 
+## Phase 3: The question, the split, the baseline
+
+### The question
+**Given the last 5 minutes of an arriving flight, predict its position 2, 5 and 10 minutes ahead.**
+
+- **Input:** the last 5 minutes of the flight = **30 points** on the 10 s grid.
+- **Output:** the position at **+2, +5 and +10 minutes** = **12, 30 and 60 steps** after the last input point.
+- **Position = latitude and longitude** (horizontal only for now). Altitude can be added later; where the aircraft
+  will be over the ground is the main question.
+- Positions are converted to **x/y in km relative to CDG** (`geo.to_local_xy`), so distances and extrapolation can
+  be done in a flat grid instead of in degrees. Checked: CDG → (0, 0); 0.1° north → (0, 11.06); 0.1° east →
+  (7.30, 0); `to_latlon(to_local_xy(…))` gives back the start.
+
+### Building examples (`examples.make_examples`)
+- One flight gives many examples: a window slides along it. At each point t, the input is the 30 points up to t,
+  and the answers are the positions at t + 12, 30 and 60 steps.
+- **Only windows where the flight still exists 10 minutes later** count, since flights that land sooner have no
+  answer for the furthest horizon. Consequence: predictions only cover flights that are at least 10 minutes from
+  landing, and flights shorter than 15 minutes (90 points) give no examples at all.
+- **One window every 3 steps (30 s)**, not every step: consecutive windows are nearly identical, so this keeps
+  enough examples with less redundancy.
+- Each example stores `t_index` (the position of t within its flight), so the full history can be rebuilt later.
+- Result: **23,463 examples from 3,171 of 5,718 flights** (the other ~45% are shorter than 15 minutes in the box).
+- Checked by hand on `010205_6` (MSR801): answer times exactly +2, +5, +10 min, positions matching the flight.
+
+### Interpolated gaps
+- Some examples had an error of almost exactly 0 for constant velocity, e.g. `3474ce_5` around 23:22 UTC: every
+  step moved by exactly the same amount. Not real flight: a coverage hole of several minutes that resampling had
+  filled with a straight line (gaps under 10 min aren't split by `split_flights`).
+- These flattered constant velocity (and would flatter any model), and some answers were guesses, not measurements.
+- Fix: `resample_flight` adds **`is_gap`** = the grid point lies in a stretch of more than **60 s** without a real
+  point. `make_examples` **skips windows whose history or answer points are gaps** (~1.5% of windows).
+- Zero-error examples: 35 → 7. The remaining 7 (e.g. `394a01_9`) are real straight, constant-speed flight
+  (autopilot on a straight leg), and too few to matter.
+
+### Train / test split (`examples.select_days`)
+- **Split by day, never by row**: windows from the same flight overlap, so if one flight's windows ended up on both
+  sides, test scores would look far better than they really are (data leakage).
+- Whole flights are assigned by the date of their first example, so a flight crossing midnight is never split.
+- Data: 21–30 Nov (20 Nov excluded in Phase 2; 30 Nov is a partial day, excluded from the split).
+- **15,098** training examples (21–26 Nov), **6,715** test examples (27–29 Nov): a 69/31 split.
+  No flight appears in both.
+- The test set is not used for decisions; models are tuned on the training days only.
+
+### Metric
+- **Distance error in km** between the predicted and the real position: straight-line distance in the local km grid
+  (`baseline.prediction_errors`), equal to `haversine_km` to well under 1% over this area.
+- Reported per horizon (2, 5, 10 min): **mean**, **median** and **90th percentile** (the bad cases matter, not just
+  the average).
+- Every model is scored by the same function (`evaluate.compare`), so results are comparable.
+
+### Baselines
+- **Constant velocity:** the aircraft keeps its current speed and direction, taken from its last two positions
+  (the displacement over the last 10 s, repeated 12, 30 and 60 times). `true_track` isn't needed: direction and
+  speed are in the positions themselves.
+- **Stay put:** the aircraft stays where it is.
+- **Go to CDG:** the aircraft will be at the airport, i.e. (0, 0).
+
+What the baselines show:
+- **Short term, physics wins:** over 2–5 minutes, aircraft mostly keep going the way they're going.
+- **Long term, the destination wins:** at 10 minutes, "go to CDG" (8.7 km) is ~10× better than constant velocity
+  (82 km). A typical example is 40–60 km out at 500–600 km/h, so constant velocity sends it 80–100 km in a straight
+  line, far past the airport, while in reality it slows down, turns and lands.
+- **No single baseline is good at every horizon.**
+- Train and test numbers are within 0.6 km of each other: the test days behave like the training days, so later
+  differences between train and test will come from the models, not from unusual days.
+
+**Target for Phase 4 (test set, median): beat 1.3 km at 2 min, 16.9 km at 5 min and 8.7 km at 10 min.**
+
+### Worst cases (constant velocity, 10 min, test set)
+- Worst: **`3950ce_33` (AFR54JK), 126 km error** (`plots/worst_case_AFR54JK.png`).
+  - History: flying west, south of CDG, at ~520 km/h (the downwind leg, past the airport).
+  - Real future: a U-turn ~30 km west of CDG, back east on final approach just south of the airport, then on past
+    CDG and turning south. Probably a **go-around** (aborted landing); to confirm with its altitude.
+  - Constant velocity extends the westward line to ~110 km west of CDG, while the aircraft ends 16 km east of it.
+- Lessons for models: arrivals don't keep going straight; the downwind → U-turn → final pattern is very regular
+  (learnable from past flights); rare events like go-arounds will stay hard.
+
 ## Open questions / ideas
 - Should a callsign change start a new flight, even without a gap?
 - A better split rule for the ambiguous 5–60 min gaps: split on a long gap only if the aircraft was low or on the ground before it?
