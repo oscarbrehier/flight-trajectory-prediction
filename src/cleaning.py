@@ -171,7 +171,7 @@ def fix_altitude_spikes(df, max_vertical_ms=50, min_jump_m=300):
 RESAMPLE_COLUMNS = ["latitude", "longitude", "geo_altitude", "velocity", "vertical_rate"]
 ID_COLUMNS = ["flight_id", "icao24", "callsign"]
 
-def resample_flight(flight, freq="10s"):
+def resample_flight(flight, freq="10s", max_gap="60s"):
 	"""Resample a flight onto an evenly spaced time grid.
  
 	Builds a grid with one point every `freq`, from the flights
@@ -183,13 +183,20 @@ def resample_flight(flight, freq="10s"):
 	ID columns (flight_id, icao24, callsign) are a flight and
 	copied to every row.
  
+	Each row also gets is_gap: True when the grid point lies inside
+	a stretch of more than `map_gap` with no real points (the
+ 	interpolated position there is a straight-line guess across a
+  	coverage hole, not a measurement).
+ 
 	Args:
 		flight: Rows of a single flight, with time position (Unix s),
 			the RESAMPLE_COLUMNS and the ID_COLUMNS.
 		freq: Grid spacing, as a pandas frequency string.
+		max_gap: Longest stretch without real points still treated as
+			measured, as a pandas time string.
   
 	Returns a new DataFrame with one row per time, a `time`
-	column (UTC datetime), the interpolated columns and the ID
+	column (UTC datetime), the interpolated columns, is_gap and the ID
 	columns. Empty if the flight is shorter than one grid step.
 	The input is not modified.
  	"""
@@ -205,6 +212,11 @@ def resample_flight(flight, freq="10s"):
 
 	combined = data.reindex(data.index.union(grid))
 	combined = combined.interpolate(method="time")
+ 
+	real_times = pd.Series(data.index, index=data.index).reindex(combined.index)
+	prev_real = real_times.ffill()
+	next_real = real_times.bfill()
+	combined["is_gap"] = (next_real - prev_real) > pd.Timedelta(max_gap)
 
 	resampled = combined.loc[grid]
 	resampled.index.name = "time"
